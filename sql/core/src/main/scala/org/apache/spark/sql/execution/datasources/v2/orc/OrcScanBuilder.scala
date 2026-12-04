@@ -23,7 +23,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.read.SupportsPushDownAggregates
 import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, PartitioningAwareFileIndex}
-import org.apache.spark.sql.execution.datasources.orc.OrcFilters
+import org.apache.spark.sql.execution.datasources.orc.{OrcFilters, OrcUtils}
 import org.apache.spark.sql.execution.datasources.v2.FileScanBuilder
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.Filter
@@ -51,6 +51,10 @@ case class OrcScanBuilder(
   private var pushedAggregations = Option.empty[Aggregation]
 
   override protected val supportsNestedSchemaPruning: Boolean = true
+
+  override def pruneColumns(requiredSchema: StructType): Unit = {
+    super.pruneColumns(OrcUtils.keepPositionalPrefixes(dataSchema, requiredSchema, hadoopConf))
+  }
 
   override def build(): OrcScan = {
     // the `finalSchema` is either pruned in pushAggregation (if aggregates are

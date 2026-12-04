@@ -747,6 +747,62 @@ abstract class OrcSourceSuite extends OrcSuite with SharedSparkSession {
     }
   }
 
+  test("SPARK-XXXXX: nested schema pruning with ORC positional evolution level 2 or more") {
+    // At level L, ORC maps L levels of struct fields by position, counting the top level and each
+    // array and map level, so a pruned struct within those levels keeps a prefix of its fields.
+    def readSchema(df: DataFrame): Option[String] = df.queryExecution.sparkPlan.collectFirst {
+      case scan: FileSourceScanExec => scan.requiredSchema.catalogString
+      case scan: BatchScanExec => scan.scan.readSchema().catalogString
+    }
+    val level = "orc.force.positional.evolution.level"
+
+    Seq(true, false).foreach { vectorized =>
+      withSQLConf(
+          SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> vectorized.toString,
+          SQLConf.ORC_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized.toString,
+          SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+        withTempPath { dir =>
+          spark.sql(
+            """SELECT array(named_struct('sibling', 11, 'wanted', 22)) AS arr,
+              |  named_struct('s1', 1, 's2', 2) AS st,
+              |  map('k', named_struct('m1', 5, 'm2', 6)) AS mp,
+              |  named_struct('x', named_struct('p', 1, 'q', 3), 'y', 5) AS st3""".stripMargin)
+            .write.orc(dir.getCanonicalPath)
+          Seq(
+            "2" -> ("struct<arr:array<struct<wanted:int>>,st:struct<s1:int,s2:int>," +
+              "st3:struct<x:struct<q:int>>>"),
+            "3" -> ("struct<arr:array<struct<sibling:int,wanted:int>>," +
+              "st:struct<s1:int,s2:int>,st3:struct<x:struct<p:int,q:int>>>")
+          ).foreach { case (levels, expectedReadSchema) =>
+            val df = spark.read
+              .option(FORCE_POSITIONAL_EVOLUTION.getAttribute, "true")
+              .option(level, levels)
+              .orc(dir.getCanonicalPath)
+            val pruned = df.selectExpr("arr[0].wanted", "st.s2", "st3.x.q")
+            assert(readSchema(pruned) === Some(expectedReadSchema))
+            checkAnswer(pruned, Row(22, 2, 3))
+            checkAnswer(df.selectExpr("st.s1", "mp['k'].m2", "st3.y", "arr.wanted"),
+              Row(1, 6, 5, Seq(22)))
+            checkAnswer(df.where("st.s2 = 2").selectExpr("st3.y"), Row(5))
+          }
+        }
+
+        // A file written by an old version of Hive has no field names, so it is read by position
+        // at the configured level without forcing it as well.
+        withTempPath { dir =>
+          spark.sql("SELECT named_struct('s1', 1, 's2', 2) AS _col0, 7 AS _col1")
+            .write.orc(dir.getCanonicalPath)
+          val df = spark.read
+            .schema("st struct<s1:int,s2:int>, i int")
+            .option(level, "2")
+            .orc(dir.getCanonicalPath)
+          checkAnswer(df.selectExpr("st.s2", "i"), Row(2, 7))
+          checkAnswer(df.where("st.s2 = 2").selectExpr("i"), Row(7))
+        }
+      }
+    }
+  }
+
   test("SPARK-58814: parallel schema merging preserves first-class CHAR/VARCHAR") {
     withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
       withTempPath { dir =>

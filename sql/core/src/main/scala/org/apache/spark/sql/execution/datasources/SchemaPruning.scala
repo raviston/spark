@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
+import org.apache.spark.sql.execution.datasources.orc.{OrcFileFormat, OrcUtils}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.apache.spark.sql.util.SchemaUtils._
@@ -74,7 +74,15 @@ object SchemaPruning extends Rule[LogicalPlan] {
     if (requestedRootFields.exists { root: RootField => !root.derivedFromAtt }) {
 
       val prunedDataSchema = if (canPruneDataSchema(hadoopFsRelation)) {
-        pruneSchema(hadoopFsRelation.dataSchema, requestedRootFields)
+        val dataSchema = hadoopFsRelation.dataSchema
+        val pruned = pruneSchema(dataSchema, requestedRootFields)
+        hadoopFsRelation.fileFormat match {
+          case _: OrcFileFormat =>
+            val hadoopConf = hadoopFsRelation.sparkSession.sessionState
+              .newHadoopConfWithOptions(hadoopFsRelation.options)
+            OrcUtils.keepPositionalPrefixes(dataSchema, pruned, hadoopConf)
+          case _ => pruned
+        }
       } else {
         hadoopFsRelation.dataSchema
       }

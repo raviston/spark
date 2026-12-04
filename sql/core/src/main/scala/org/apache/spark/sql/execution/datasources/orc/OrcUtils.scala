@@ -571,8 +571,10 @@ object OrcUtils extends Logging {
       // ORC maps the top-level fields to the file by position here, so every field of the data
       // schema is read. Read a required field with its type in the result schema though, which
       // can be pruned to the required nested fields: ORC resolves the nested fields of that type
-      // by name, while the readers convert a nested value to the required type by position. Like
-      // `requestedColumnIds`, this looks up the required fields by name in the data schema.
+      // by name (or by position within `orc.force.positional.evolution.level`, see
+      // `keepPositionalPrefixes`), while the readers convert a nested value to the required type
+      // by position. Like `requestedColumnIds`, this looks up the required fields by name in the
+      // data schema.
       val requiredFields = resultSchema.fields.dropRight(partitionSchema.length)
         .map(f => f.name -> f).toMap
       StructType(dataSchema.fields.map(f => requiredFields.getOrElse(f.name, f)) ++
@@ -583,6 +585,66 @@ object OrcUtils extends Logging {
       OrcUtils.getOrcSchemaString(orcReadSchemaWithoutCharVarchar(readSchema))
     OrcConf.MAPRED_INPUT_SCHEMA.setString(conf, resultSchemaString)
     resultSchemaString
+  }
+
+  /**
+   * With positional schema evolution, ORC maps the fields of a struct to the file by position
+   * down to `orc.force.positional.evolution.level` levels, counting the top level and each array
+   * and map level (see `SchemaEvolution.buildConversion`). All top-level fields are read in this
+   * case (see `orcResultSchemaString`), but a struct within the levels below is read correctly
+   * only if it keeps a prefix of its fields in the data schema. E.g. at level 2, `st.s2` of
+   * `st struct<s1: int, s2: int>` is read as the file's `s1` if `st` is pruned to
+   * `struct<s2: int>`.
+   *
+   * So this returns `requiredSchema`, as pruned by nested schema pruning, with each such struct
+   * extended to the shortest prefix of its fields in `dataSchema` that holds its required fields.
+   * A field added this way keeps its type in `dataSchema`. A top-level field that is not in
+   * `dataSchema`, e.g. a partition column, is kept as is.
+   *
+   * It does nothing at level 1, the default. At a higher level it applies whether or not the
+   * positional evolution is forced, as a file with `_colN` field names is also read by position
+   * at that level, see `requestedColumnIds`.
+   */
+  def keepPositionalPrefixes(
+      dataSchema: StructType,
+      requiredSchema: StructType,
+      conf: Configuration): StructType = {
+    val levels = OrcConf.FORCE_POSITIONAL_EVOLUTION_LEVEL.getInt(conf)
+    if (levels <= 1) {
+      requiredSchema
+    } else {
+      StructType(requiredSchema.fields.map { field =>
+        dataSchema.find(_.name == field.name).map { dataField =>
+          field.copy(dataType =
+            keepPositionalPrefixes(dataField.dataType, field.dataType, levels - 1))
+        }.getOrElse(field)
+      })
+    }
+  }
+
+  // `levels` is the number of levels from `dataType`'s level down that ORC maps by position.
+  private def keepPositionalPrefixes(
+      dataType: DataType,
+      requiredType: DataType,
+      levels: Int): DataType = (dataType, requiredType) match {
+    case _ if levels <= 0 => requiredType
+    case (data: StructType, required: StructType)
+        if required.fieldNames.forall(data.fieldNames.contains) =>
+      val requiredFields = required.fields.map(f => f.name -> f).toMap
+      val prefixLength = data.fields.lastIndexWhere(f => requiredFields.contains(f.name)) + 1
+      StructType(data.fields.take(prefixLength).map { dataField =>
+        requiredFields.get(dataField.name).map { f =>
+          f.copy(dataType = keepPositionalPrefixes(dataField.dataType, f.dataType, levels - 1))
+        }.getOrElse(dataField)
+      })
+    case (data: ArrayType, required: ArrayType) =>
+      required.copy(elementType =
+        keepPositionalPrefixes(data.elementType, required.elementType, levels - 1))
+    case (data: MapType, required: MapType) =>
+      required.copy(
+        keyType = keepPositionalPrefixes(data.keyType, required.keyType, levels - 1),
+        valueType = keepPositionalPrefixes(data.valueType, required.valueType, levels - 1))
+    case _ => requiredType
   }
 
   /**
